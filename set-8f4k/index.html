@@ -33,12 +33,15 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
+      overscroll-behavior: none;
+      touch-action: none;
       background-color: var(--paper);
       color: var(--ink);
       font-family: var(--font-helvetica);
       -webkit-font-smoothing: antialiased;
       user-select: none;
       -webkit-user-select: none;
+      -webkit-touch-callout: none;
     }
 
     body.ar-camera-active {
@@ -87,8 +90,8 @@
 
     .camera-scrim-bottom {
       bottom: 0;
-      height: 135px;
-      background: linear-gradient(to top, rgba(0, 0, 0, 0.52), rgba(0, 0, 0, 0));
+      height: 175px;
+      background: linear-gradient(to top, rgba(0, 0, 0, 0.56) 0%, rgba(0, 0, 0, 0.28) 58%, rgba(0, 0, 0, 0) 100%);
     }
 
     body.ar-camera-active .camera-scrim-top,
@@ -105,11 +108,12 @@
       z-index: 5;
     }
 
-    /* DOM Overlay Root (keeps UI visible inside Android WebXR immersive-ar too!) */
+    /* DOM Overlay Root (active touch surface inside Android WebXR immersive-ar & iOS Camera AR) */
     #ar-overlay-root {
       position: fixed;
       inset: 0;
-      pointer-events: none;
+      pointer-events: auto;
+      touch-action: none;
       z-index: 20;
     }
 
@@ -2610,23 +2614,28 @@
             _targetCamQuat.premultiply(_pitchClampQuat);
           }
 
+          const isDraggingBrick = typeof dragState !== "undefined" && dragState.piece !== null;
           if (!arState.smoothQuatInitialized) {
             arState.smoothCamQuat.copy(_targetCamQuat);
             arState.smoothQuatInitialized = true;
           } else {
-            arState.smoothCamQuat.slerp(_targetCamQuat, 1 - Math.exp(-16 * dt));
+            // Extra gyro steadiness while finger is actively dragging a brick onto the build
+            const gyroRate = isDraggingBrick ? 5.5 : 16.0;
+            arState.smoothCamQuat.slerp(_targetCamQuat, 1 - Math.exp(-gyroRate * dt));
           }
 
           _tmpFwd.set(0, 0, -1).applyQuaternion(arState.smoothCamQuat);
           camera.quaternion.copy(arState.smoothCamQuat);
           camera.position.copy(this.target).addScaledVector(_tmpFwd, -this.radius);
+          camera.updateMatrixWorld();
 
-          // Run 128x96 optical-flow surface stabilization once placed on table
-          if (arState.placedOnSurface) {
+          // Short-horizon micro-tremor damping with elastic recentering (prevents 60ms ISP/IMU phase-lag drift)
+          if (arState.placedOnSurface && !isDraggingBrick) {
+            arState.opticalTargetOffset.multiplyScalar(Math.exp(-2.2 * dt));
             const flow = opticalTracker.step(videoEl, dt, dYawFrame, dElevFrame);
-            if (flow.fresh && flow.tracked >= 5) {
+            if (flow.fresh && flow.tracked >= 6 && Math.hypot(dYawFrame, dElevFrame) < 0.035) {
               const fPx = (opticalTracker.h * 0.5) / Math.tan(THREE.MathUtils.degToRad(46 * 0.5));
-              const worldPerPx = (this.radius / fPx) * 0.80;
+              const worldPerPx = (this.radius / fPx) * 0.45;
 
               _camRightXZ.set(1, 0, 0).applyQuaternion(arState.smoothCamQuat);
               _camRightXZ.y = 0;
@@ -2639,17 +2648,14 @@
               }
               if (_camFwdXZ.lengthSq() > 1e-4) _camFwdXZ.normalize();
 
-              const elevScale = 1.0 / Math.max(0.38, Math.min(1.0, Math.abs(_tmpFwd.y)));
+              const elevScale = 1.0 / Math.max(0.45, Math.min(1.0, Math.abs(_tmpFwd.y)));
               arState.opticalTargetOffset.x += (_camRightXZ.x * flow.dxPx - _camFwdXZ.x * flow.dyPx * elevScale) * worldPerPx;
               arState.opticalTargetOffset.y += (_camRightXZ.z * flow.dxPx - _camFwdXZ.z * flow.dyPx * elevScale) * worldPerPx;
 
               const offLen = arState.opticalTargetOffset.length();
-              if (offLen > 0.62) {
-                arState.opticalTargetOffset.multiplyScalar(0.62 / offLen);
+              if (offLen > 0.12) {
+                arState.opticalTargetOffset.multiplyScalar(0.12 / offLen);
               }
-            } else if (opticalTracker.lowTextureSec > 4.2 && !arState.lowTextureTipShown && !isComplete) {
-              arState.lowTextureTipShown = true;
-              setStatus("Blank or dim surface detected. Tap 3D Table anytime if camera view drifts.", false);
             }
 
             const ok = 1 - Math.exp(-14 * dt);
@@ -2662,26 +2668,6 @@
         // Tier 2B (Camera without Gyroscope / Motion Denied) & Tier 3 (3D Studio Table Mode): Smooth Touch-Orbit
         if (this.autoSpin && !this.isOrbiting) {
           this.goalTheta += dt * 0.25;
-        }
-
-        // Even without gyroscope, run gentle optical-flow table stabilization in camera mode when finger is not orbiting
-        if (arState.mode === "camera-gyro" && arState.placedOnSurface && !this.isOrbiting) {
-          const flow = opticalTracker.step(videoEl, dt, 0, 0);
-          if (flow.fresh && flow.tracked >= 5) {
-            const fPx = (opticalTracker.h * 0.5) / Math.tan(THREE.MathUtils.degToRad(46 * 0.5));
-            const worldPerPx = (this.radius / fPx) * 0.78;
-            const cosT = Math.cos(this.theta);
-            const sinT = Math.sin(this.theta);
-            // Camera right in XZ is (cosT, -sinT); camera forward in XZ is (-sinT, -cosT)
-            const elevScale = 1.0 / Math.max(0.40, Math.cos(this.phi));
-            arState.opticalTargetOffset.x += (cosT * flow.dxPx + sinT * flow.dyPx * elevScale) * worldPerPx;
-            arState.opticalTargetOffset.y += (-sinT * flow.dxPx + cosT * flow.dyPx * elevScale) * worldPerPx;
-            const offLen = arState.opticalTargetOffset.length();
-            if (offLen > 0.62) arState.opticalTargetOffset.multiplyScalar(0.62 / offLen);
-          }
-          const ok = 1 - Math.exp(-14 * dt);
-          worldAnchor.position.x += (arState.opticalTargetOffset.x - worldAnchor.position.x) * ok;
-          worldAnchor.position.z += (arState.opticalTargetOffset.y - worldAnchor.position.z) * ok;
         }
 
         camera.up.set(0, 1, 0);
@@ -3083,81 +3069,204 @@
     }
 
     // -----------------------------------------------------------------------
-    // 10. Anchor-Local Raycast & Touch Dragging (Works in Studio, Camera AR, AND WebXR!)
+    // 10. Anchor-Local Raycast & 1:1 Finger-Locked AR Touch Dragging
+    //     (Fixes Three.js WebXR monocular ArrayCamera projectionMatrixInverse bug,
+    //      WebXR DOM-Overlay beforexrselect cancellation, fat-thumb picking, and
+    //      shallow table-angle ray horizon blowup)
     // -----------------------------------------------------------------------
+    const arOverlayRoot = document.getElementById("ar-overlay-root");
     const raycaster = new THREE.Raycaster();
     const pointerNDC = new THREE.Vector2();
-    const localPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-    const worldPlane = new THREE.Plane();
-    const worldHit = new THREE.Vector3();
-    const localHit = new THREE.Vector3();
     const projVec = new THREE.Vector3();
+    const _pickFocusLocal = new THREE.Vector3();
+    const _slotFocusLocal = new THREE.Vector3();
+    const _camPosWorld = new THREE.Vector3();
+    const _camFwdWorld = new THREE.Vector3();
+    const _startWorld = new THREE.Vector3();
+    const _goalWorld = new THREE.Vector3();
+    const _tmpDiff = new THREE.Vector3();
+    const _viewHitLocal = new THREE.Vector3();
+    const _planeHitLocal = new THREE.Vector3();
+    const _finalDragLocal = new THREE.Vector3();
+    const _rayOrigLocal = new THREE.Vector3();
+    const _rayEndLocal = new THREE.Vector3();
+    const _rayDirLocal = new THREE.Vector3();
 
     const dragState = {
       piece: null,
       pointerId: null,
+      captureEl: null,
       startX: 0,
       startY: 0,
       moved: false,
-      offsetXZ: new THREE.Vector2(),
+      grabOffsetPx: new THREE.Vector2(),
+      goalLocal: new THREE.Vector3(0, 0.16, 0),
       magnetSlot: null,
       lastTapPiece: null,
       lastTapTime: 0,
     };
 
+    // Prevent WebXR DOM Overlay from hijacking brick drags into transient-pointer XR select events
+    arOverlayRoot.addEventListener("beforexrselect", (ev) => {
+      ev.preventDefault();
+    });
+
+    function getViewportRect() {
+      const el = renderer.xr.isPresenting ? arOverlayRoot : renderer.domElement;
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return r;
+      return { left: 0, top: 0, width: window.innerWidth, height: window.innerHeight };
+    }
+
     function getActiveCamera() {
-      return renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+      if (renderer.xr.isPresenting) {
+        const xrCam = renderer.xr.getCamera();
+        // Three.js WebXRManager leaves ArrayCamera.projectionMatrixInverse stale when cameras.length === 1 (phone AR);
+        // cameras[0] holds the live ARCore 6-DOF pose and exact phone camera intrinsics!
+        const subCam = (xrCam && xrCam.cameras && xrCam.cameras.length > 0) ? xrCam.cameras[0] : xrCam;
+        if (subCam && subCam.projectionMatrix && subCam.projectionMatrixInverse) {
+          subCam.projectionMatrixInverse.copy(subCam.projectionMatrix).invert();
+        }
+        return subCam;
+      }
+      return camera;
+    }
+
+    function syncTransformMatrices() {
+      const cam = getActiveCamera();
+      cam.updateMatrixWorld();
+      worldAnchor.updateMatrixWorld(true);
+      return cam;
     }
 
     function updateNDC(clientX, clientY) {
-      pointerNDC.x = (clientX / window.innerWidth) * 2 - 1;
-      pointerNDC.y = -(clientY / window.innerHeight) * 2 + 1;
+      const r = getViewportRect();
+      pointerNDC.x = ((clientX - r.left) / r.width) * 2 - 1;
+      pointerNDC.y = -((clientY - r.top) / r.height) * 2 + 1;
+    }
+
+    function projectLocalToScreen(localPt, outObj) {
+      const cam = getActiveCamera();
+      const r = getViewportRect();
+      projVec.copy(localPt).applyMatrix4(worldAnchor.matrixWorld).project(cam);
+      outObj.x = r.left + (projVec.x * 0.5 + 0.5) * r.width;
+      outObj.y = r.top + (-projVec.y * 0.5 + 0.5) * r.height;
+      outObj.z = projVec.z;
+      return outObj;
+    }
+
+    const _scrTmpA = { x: 0, y: 0, z: 0 };
+    const _scrTmpB = { x: 0, y: 0, z: 0 };
+
+    function screenDistanceToAnchorPoint(clientX, clientY, localPt) {
+      projectLocalToScreen(localPt, _scrTmpA);
+      if (_scrTmpA.z > 1.05) return 9999;
+      return Math.hypot(clientX - _scrTmpA.x, clientY - _scrTmpA.y);
     }
 
     function pickUnplacedPiece(clientX, clientY) {
+      const cam = syncTransformMatrices();
       updateNDC(clientX, clientY);
-      raycaster.setFromCamera(pointerNDC, getActiveCamera());
+      raycaster.setFromCamera(pointerNDC, cam);
       const activeProxies = pickables.filter((pr) => !pr.userData.piece.placed && pr.userData.piece.unlocked);
       const hits = raycaster.intersectObjects(activeProxies, false);
-      return hits.length > 0 ? hits[0].object.userData.piece : null;
+      if (hits.length > 0) {
+        return hits[0].object.userData.piece;
+      }
+
+      // 48 CSS px fat-thumb screen-space proximity fallback for handheld AR cameras
+      let bestPiece = null;
+      let bestPx = 48;
+      for (const p of pieces) {
+        if (p.placed || !p.unlocked) continue;
+        _pickFocusLocal.set(p.mesh.position.x, p.mesh.position.y + p.height * 0.45, p.mesh.position.z);
+        const dCenter = screenDistanceToAnchorPoint(clientX, clientY, _pickFocusLocal);
+        const dBase = screenDistanceToAnchorPoint(clientX, clientY, p.mesh.position);
+        const d = Math.min(dCenter, dBase);
+        if (d < bestPx) {
+          bestPx = d;
+          bestPiece = p;
+        }
+      }
+      return bestPiece;
     }
 
     function didHitGhostTarget(clientX, clientY) {
       if (!ghostMesh.visible || !selectedPiece) return false;
+      const cam = syncTransformMatrices();
       updateNDC(clientX, clientY);
-      raycaster.setFromCamera(pointerNDC, getActiveCamera());
-      return raycaster.intersectObject(ghostHitProxy, false).length > 0;
+      raycaster.setFromCamera(pointerNDC, cam);
+      if (raycaster.intersectObject(ghostHitProxy, false).length > 0) return true;
+      return screenDistanceToAnchorPoint(clientX, clientY, ghostMesh.position) < 68;
     }
 
-    function projectRayToAnchorHeight(clientX, clientY, localHeightY) {
-      updateNDC(clientX, clientY);
-      raycaster.setFromCamera(pointerNDC, getActiveCamera());
-      localPlane.set(new THREE.Vector3(0, 1, 0), -localHeightY);
-      worldPlane.copy(localPlane).applyMatrix4(worldAnchor.matrixWorld);
-      if (raycaster.ray.intersectPlane(worldPlane, worldHit)) {
-        localHit.copy(worldHit);
-        worldAnchor.worldToLocal(localHit);
-        const r = Math.hypot(localHit.x, localHit.z);
-        if (r > 0.95) {
-          localHit.x *= 0.95 / r;
-          localHit.z *= 0.95 / r;
+    // Hybrid 1:1 finger-locked 3D drag solver: works from steep top-down (90 deg) down to horizontal side-views (0 deg)
+    function computeFingerLockedDragPos(piece, effClientX, effClientY, outLocal) {
+      const cam = syncTransformMatrices();
+      updateNDC(effClientX, effClientY);
+      raycaster.setFromCamera(pointerNDC, cam);
+
+      projectLocalToScreen(piece.restPos, _scrTmpA);
+      const sx0 = _scrTmpA.x, sy0 = _scrTmpA.y;
+      projectLocalToScreen(dragState.goalLocal, _scrTmpB);
+      const sx1 = _scrTmpB.x, sy1 = _scrTmpB.y;
+
+      const spanPx = Math.max(24, Math.hypot(sx1 - sx0, sy1 - sy0));
+      const remPx = Math.hypot(effClientX - sx1, effClientY - sy1);
+      const prog = THREE.MathUtils.clamp(1.0 - remPx / spanPx, 0.0, 1.0);
+
+      _camPosWorld.setFromMatrixPosition(cam.matrixWorld);
+      cam.getWorldDirection(_camFwdWorld);
+
+      _startWorld.set(piece.restPos.x, piece.restPos.y + 0.030, piece.restPos.z).applyMatrix4(worldAnchor.matrixWorld);
+      _goalWorld.copy(dragState.goalLocal).applyMatrix4(worldAnchor.matrixWorld);
+
+      const dStart = Math.max(0.06, _tmpDiff.subVectors(_startWorld, _camPosWorld).dot(_camFwdWorld));
+      const dGoal = Math.max(0.06, _tmpDiff.subVectors(_goalWorld, _camPosWorld).dot(_camFwdWorld));
+      const targetDepth = THREE.MathUtils.lerp(dStart, dGoal, prog);
+      const denom = Math.max(0.15, raycaster.ray.direction.dot(_camFwdWorld));
+
+      _viewHitLocal.copy(raycaster.ray.origin).addScaledVector(raycaster.ray.direction, targetDepth / denom);
+      worldAnchor.worldToLocal(_viewHitLocal);
+
+      _rayOrigLocal.copy(raycaster.ray.origin);
+      _rayEndLocal.copy(raycaster.ray.origin).add(raycaster.ray.direction);
+      worldAnchor.worldToLocal(_rayOrigLocal);
+      worldAnchor.worldToLocal(_rayEndLocal);
+      _rayDirLocal.subVectors(_rayEndLocal, _rayOrigLocal).normalize();
+
+      outLocal.copy(_viewHitLocal);
+      const steepness = Math.abs(_rayDirLocal.y);
+      const desiredLocalY = THREE.MathUtils.lerp(piece.restPos.y + 0.038, dragState.goalLocal.y, prog);
+
+      if (steepness > 0.22) {
+        const sRay = (desiredLocalY - _rayOrigLocal.y) / _rayDirLocal.y;
+        if (sRay > 0) {
+          _planeHitLocal.copy(_rayOrigLocal).addScaledVector(_rayDirLocal, sRay);
+          const blend = THREE.MathUtils.clamp((steepness - 0.22) / 0.30, 0.0, 1.0);
+          outLocal.lerp(_planeHitLocal, blend);
         }
-        return localHit;
       }
-      return null;
+
+      outLocal.y = THREE.MathUtils.clamp(outLocal.y, 0.018, 0.72);
+      const radXZ = Math.hypot(outLocal.x, outLocal.z);
+      if (radXZ > 0.85) {
+        outLocal.x *= 0.85 / radXZ;
+        outLocal.z *= 0.85 / radXZ;
+      }
+      return outLocal;
     }
 
-    function screenDistanceToAnchorPoint(clientX, clientY, localPt) {
-      projVec.copy(localPt).applyMatrix4(worldAnchor.matrixWorld).project(getActiveCamera());
-      const sx = (projVec.x * 0.5 + 0.5) * window.innerWidth;
-      const sy = (-projVec.y * 0.5 + 0.5) * window.innerHeight;
-      return Math.hypot(clientX - sx, clientY - sy);
-    }
-
-    // Bind pointer events to window so WebXR DOM Overlay & canvas touches both route cleanly
     function isUIButtonTarget(target) {
       return Boolean(target && target.closest && target.closest("button, .launch-screen"));
     }
+
+    // Prevent iOS Safari WebKit rubber-band / pull-to-refresh cancellation during brick drags
+    window.addEventListener("touchmove", (e) => {
+      if (!launchScreen.classList.contains("hidden") && !isUIButtonTarget(e.target)) {
+        e.preventDefault();
+      }
+    }, { passive: false });
 
     window.addEventListener("pointerdown", (e) => {
       if (isUIButtonTarget(e.target)) return;
@@ -3208,28 +3317,42 @@
         const hitPiece = pickUnplacedPiece(e.clientX, e.clientY);
         if (hitPiece) {
           if (hitPiece.is_flame) flamePhysics = null;
+          hitPiece.anim = null;
           dragState.piece = hitPiece;
           dragState.pointerId = e.pointerId;
+          dragState.captureEl = (e.target && e.target.setPointerCapture) ? e.target : null;
+          if (dragState.captureEl) {
+            try { dragState.captureEl.setPointerCapture(e.pointerId); } catch (_) {}
+          }
           dragState.startX = e.clientX;
           dragState.startY = e.clientY;
           dragState.moved = false;
           dragState.magnetSlot = null;
           hitPiece.aoShadow.visible = false;
 
-          const liftY = hitPiece.restPos.y + 0.045;
-          const pt = projectRayToAnchorHeight(e.clientX, e.clientY, liftY);
-          if (pt) {
-            dragState.offsetXZ.set(hitPiece.mesh.position.x - pt.x, hitPiece.mesh.position.z - pt.z);
+          _pickFocusLocal.set(hitPiece.mesh.position.x, hitPiece.mesh.position.y + 0.025, hitPiece.mesh.position.z);
+          projectLocalToScreen(_pickFocusLocal, _scrTmpA);
+          dragState.grabOffsetPx.set(
+            THREE.MathUtils.clamp(_scrTmpA.x - e.clientX, -36, 36),
+            THREE.MathUtils.clamp(_scrTmpA.y - e.clientY, -36, 36)
+          );
+
+          const req = checkRequirements(hitPiece);
+          const prefSlot = req.ok ? findPreferredSlot(hitPiece) : null;
+          if (prefSlot) {
+            dragState.goalLocal.set(prefSlot.pos.x, prefSlot.pos.y + 0.024, prefSlot.pos.z);
           } else {
-            dragState.offsetXZ.set(0, 0);
+            dragState.goalLocal.set(0, Math.max(0.14, hitPiece.defaultTargetPos.y + 0.024), 0);
           }
+
+          // Immediate tactile lift confirmation on touch
+          hitPiece.mesh.position.y = hitPiece.restPos.y + 0.028;
 
           sfx.playPick();
           showReadout(hitPiece, "Part");
 
-          const req = checkRequirements(hitPiece);
           if (req.ok) {
-            setStatus(`Move ${hitPiece.label} over the center build to snap.`, false);
+            setStatus(`Drag ${hitPiece.label} onto the center build to snap.`, false);
           } else {
             const needLabel = GROUP_FRIENDLY_NAMES[req.missingGroup] || req.missingGroup;
             setStatus(`Place ${needLabel} first.`, true);
@@ -3283,23 +3406,29 @@
 
       if (dragState.piece && e.pointerId === dragState.pointerId) {
         const p = dragState.piece;
-        if (Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY) > 6) {
+        const moveDistPx = Math.hypot(e.clientX - dragState.startX, e.clientY - dragState.startY);
+        if (moveDistPx > 6) {
           dragState.moved = true;
         }
 
+        const decay = Math.exp(-moveDistPx / 42);
+        const effX = e.clientX + dragState.grabOffsetPx.x * decay;
+        const effY = e.clientY + dragState.grabOffsetPx.y * decay;
+
+        syncTransformMatrices();
         const req = checkRequirements(p);
         let bestSlot = null;
         if (req.ok) {
           const openSlots = getOpenSlotsForPiece(p);
           let bestScore = Infinity;
           for (const s of openSlots) {
-            const pxDist = screenDistanceToAnchorPoint(e.clientX, e.clientY, s.pos);
-            const hitAtTargetY = projectRayToAnchorHeight(e.clientX, e.clientY, s.pos.y);
-            const worldDist = hitAtTargetY ? Math.hypot(hitAtTargetY.x - s.pos.x, hitAtTargetY.z - s.pos.z) : 999;
-            if (pxDist < 68 || worldDist < 0.105) {
-              const score = pxDist + worldDist * 400;
-              if (score < bestScore) {
-                bestScore = score;
+            _slotFocusLocal.set(s.pos.x, s.pos.y + p.height * 0.35, s.pos.z);
+            const pxDistCenter = screenDistanceToAnchorPoint(effX, effY, _slotFocusLocal);
+            const pxDistBase = screenDistanceToAnchorPoint(effX, effY, s.pos);
+            const pxDist = Math.min(pxDistCenter, pxDistBase);
+            if (pxDist < 84) {
+              if (pxDist < bestScore) {
+                bestScore = pxDist;
                 bestSlot = s;
               }
             }
@@ -3313,17 +3442,26 @@
           ghostMesh.rotation.set(0, bestSlot.rotY, 0);
           ghostMesh.visible = true;
 
-          p.mesh.position.set(bestSlot.pos.x, bestSlot.pos.y + 0.026, bestSlot.pos.z);
+          p.mesh.position.set(bestSlot.pos.x, bestSlot.pos.y + 0.022, bestSlot.pos.z);
           p.mesh.rotation.set(0, bestSlot.rotY, 0);
         } else {
           if (!hintEnabled) ghostMesh.visible = false;
-          const basePt = projectRayToAnchorHeight(e.clientX, e.clientY, p.restPos.y + 0.05);
-          if (basePt) {
-            const wx = basePt.x + dragState.offsetXZ.x * 0.35;
-            const wz = basePt.z + dragState.offsetXZ.y * 0.35;
-            const centerProximity = Math.max(0, 1 - Math.hypot(wx, wz) / 0.42);
-            const hoverY = p.restPos.y + 0.055 + centerProximity * (p.defaultTargetPos.y + 0.04);
-            p.mesh.position.set(wx, hoverY, wz);
+          computeFingerLockedDragPos(p, effX, effY, _finalDragLocal);
+          p.mesh.position.copy(_finalDragLocal);
+          if (req.ok && screenDistanceToAnchorPoint(effX, effY, _finalDragLocal) < 999) {
+            const worldD = Math.hypot(_finalDragLocal.x - dragState.goalLocal.x, _finalDragLocal.z - dragState.goalLocal.z);
+            if (worldD < 0.115) {
+              const nearSlot = findPreferredSlot(p);
+              if (nearSlot) {
+                dragState.magnetSlot = nearSlot;
+                ghostMesh.geometry = protoGeos[p.proto];
+                ghostMesh.position.copy(nearSlot.pos);
+                ghostMesh.rotation.set(0, nearSlot.rotY, 0);
+                ghostMesh.visible = true;
+                p.mesh.position.set(nearSlot.pos.x, nearSlot.pos.y + 0.022, nearSlot.pos.z);
+                p.mesh.rotation.set(0, nearSlot.rotY, 0);
+              }
+            }
           }
         }
         return;
@@ -3344,7 +3482,7 @@
       if (orbit.activePointers.size === 0) orbit.isOrbiting = false;
 
       if (!arState.placedOnSurface) {
-        if (arState.placeTapCandidate && e.pointerId === arState.placeTapCandidate.id && orbit.activePointers.size === 0) {
+        if (e.type !== "pointercancel" && arState.placeTapCandidate && e.pointerId === arState.placeTapCandidate.id && orbit.activePointers.size === 0) {
           arState.placeTapCandidate = null;
           confirmSurfacePlacement();
         }
@@ -3352,6 +3490,11 @@
       }
 
       if (dragState.piece && e.pointerId === dragState.pointerId) {
+        if (dragState.captureEl && dragState.captureEl.releasePointerCapture) {
+          try { dragState.captureEl.releasePointerCapture(e.pointerId); } catch (_) {}
+        }
+        dragState.captureEl = null;
+
         const p = dragState.piece;
         dragState.piece = null;
 
@@ -3362,16 +3505,16 @@
           return;
         }
 
-        if (!dragState.moved) {
+        if (!dragState.moved && e.type !== "pointercancel") {
           const now = performance.now();
           const req = checkRequirements(p);
-          const isDoubleTap = (dragState.lastTapPiece === p && (now - dragState.lastTapTime) < 450);
+          const isDoubleTap = (dragState.lastTapPiece === p && (now - dragState.lastTapTime) < 520);
           dragState.lastTapPiece = p;
           dragState.lastTapTime = now;
 
           if (req.ok) {
             const slot = findPreferredSlot(p);
-            if (isDoubleTap && slot) {
+            if ((isDoubleTap || selectedPiece === p) && slot) {
               ghostMesh.visible = false;
               snapPieceToSlot(p, slot, true);
               return;
@@ -3384,7 +3527,7 @@
               ghostMesh.position.copy(slot.pos);
               ghostMesh.rotation.set(0, slot.rotY, 0);
               ghostMesh.visible = true;
-              setStatus(`Tap the glowing target or double-tap ${p.label} to snap.`, false);
+              setStatus(`Tap the glowing target or tap ${p.label} again to snap.`, false);
             }
             return;
           }
@@ -3397,7 +3540,8 @@
     window.addEventListener("pointerup", finishPointer);
     window.addEventListener("pointercancel", finishPointer);
 
-    wrap.addEventListener("wheel", (e) => {
+    window.addEventListener("wheel", (e) => {
+      if (!launchScreen.classList.contains("hidden")) return;
       e.preventDefault();
       orbit.goalRadius = THREE.MathUtils.clamp(orbit.goalRadius + e.deltaY * 0.0016, 0.95, 3.2);
     }, { passive: false });
