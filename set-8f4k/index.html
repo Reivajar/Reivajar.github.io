@@ -487,6 +487,7 @@
 
     .hud-bottom.faded {
       opacity: 0;
+      visibility: hidden;
     }
 
     .hud-bottom.faded .action-row {
@@ -571,7 +572,7 @@
       <div class="launch-eyebrow">Für Christoph / 15 LEGO-Teile</div>
       <div class="launch-center">
         <h1 class="launch-headline">15 Steine. Zusammenbauen zum Enthüllen.</h1>
-        <p class="launch-desc" id="launch-desc">Platziere das Set mit der Kamera direkt vor dir im Raum, oder baue es ohne Kamera auf dem virtuellen Tisch zusammen.</p>
+        <p class="launch-desc" id="launch-desc">Platziere das Set per Kamera frei im Raum (auf dem iPhone eher so lala, danke Apple für die extra Sicherheitsschicht!) oder baue direkt auf dem virtuellen Tisch.</p>
         <p class="launch-note" id="launch-note"></p>
         <div class="launch-actions" id="launch-actions">
           <button type="button" class="launch-btn-primary" id="btn-start-ar">Im Raum platzieren (Kamera-AR)</button>
@@ -1461,10 +1462,28 @@
     }
 
     // -----------------------------------------------------------------------
-    // 5. Compact 4-Stage Mystery Tabletop Layout & Piece Instantiation
-    //    (Delivers 2-6 bricks per stage tucked closely beside the center ring,
-    //     cutting total table spread area by >55% and hiding top elements until 13/15)
+    // 5. Dual-Layout Tabletop System:
+    //    - Virtueller Tisch (studio): All 15 pieces shown at once around the ring
+    //    - Kamera-AR (camera-gyro / webxr): Compact 4-stage progressive tray beside ring
     // -----------------------------------------------------------------------
+    const PORTRAIT_STUDIO_XY = {
+      liner_base:             [-0.24,  0.34],
+      sponge_cake:            [ 0.00, -0.50],
+      frosting_pink_base:     [ 0.24,  0.34],
+      liner_wall_1:           [-0.36, -0.14],
+      liner_wall_2:           [-0.31, -0.37],
+      liner_wall_3:           [ 0.31, -0.37],
+      liner_wall_4:           [ 0.36, -0.14],
+      frosting_cream_core:    [-0.36,  0.10],
+      frosting_topper_jumper: [ 0.36,  0.10],
+      sprinkle_lime:          [-0.15,  0.58],
+      sprinkle_yellow:        [-0.05,  0.60],
+      sprinkle_cyan:          [ 0.05,  0.60],
+      sprinkle_coral:         [ 0.15,  0.58],
+      candle_stick:           [-0.34,  0.56],
+      candle_flame:           [ 0.34,  0.56],
+    };
+
     const COMPACT_STAGE_XY = {
       // Stage 1: 5 azure structural elements
       liner_base:             [ 0.000,  0.355],
@@ -1482,7 +1501,7 @@
       sprinkle_yellow:        [-0.055,  0.305],
       sprinkle_cyan:          [ 0.055,  0.305],
       sprinkle_coral:         [ 0.165,  0.275],
-      // Stage 4: final 2 topper elements (appear only at 13/15!)
+      // Stage 4: final 2 topper elements (appear only at 13/15 in AR!)
       candle_stick:           [-0.240, -0.095],
       candle_flame:           [ 0.240, -0.095],
     };
@@ -1524,9 +1543,14 @@
       candle_flame:           "Transparentes Pin-Element",
     };
 
-    function computeResponsiveTablePos(spec) {
-      if (COMPACT_STAGE_XY[spec.id]) {
+    function computeResponsiveTablePos(spec, forStudio = true) {
+      if (!forStudio && COMPACT_STAGE_XY[spec.id]) {
         const [px, pz] = COMPACT_STAGE_XY[spec.id];
+        return new THREE.Vector3(px, spec.table_pos[1], pz);
+      }
+      const isPortrait = window.innerHeight >= window.innerWidth * 1.05;
+      if (isPortrait && PORTRAIT_STUDIO_XY[spec.id]) {
+        const [px, pz] = PORTRAIT_STUDIO_XY[spec.id];
         return new THREE.Vector3(px, spec.table_pos[1], pz);
       }
       return new THREE.Vector3(...spec.table_pos);
@@ -1614,21 +1638,20 @@
       aoShadow.position.y = 0.0003;
       worldAnchor.add(aoShadow);
 
-      const tPos = computeResponsiveTablePos(spec);
+      const tPos = computeResponsiveTablePos(spec, true);
       mesh.position.copy(tPos);
       mesh.rotation.set(0, spec.table_rot_y, 0);
       const initialQuat = mesh.quaternion.clone();
       const stageNum = PIECE_STAGE[spec.id] || 1;
-      const initUnlocked = stageNum === 1;
-      mesh.visible = initUnlocked;
-      aoShadow.visible = initUnlocked;
+      mesh.visible = true;
+      aoShadow.visible = true;
       cupcakeGroup.add(mesh);
 
       const state = {
         ...spec,
         label: MYSTERY_PART_LABELS[spec.id] || spec.label,
         stage: stageNum,
-        unlocked: initUnlocked,
+        unlocked: true,
         revealT: 1.0,
         swatch_hex: MATTE_PIGMENTS[spec.color_key] || spec.color_hex,
         mesh,
@@ -1914,7 +1937,7 @@
         // Laptop / Desktop: highlight Virtual Desk first so selfie webcams are not triggered accidentally
         promoteStudioAsPrimaryLaunch(null, false);
         if (launchDesc) {
-          launchDesc.textContent = "Baue die 15 Steine direkt auf dem virtuellen Tisch zusammen. Auf dem Smartphone kannst du das Set auch per Kamera frei im Raum platzieren.";
+          launchDesc.textContent = "Baue die 15 Steine direkt auf dem virtuellen Tisch zusammen. Auf dem Smartphone geht das auch per Kamera frei im Raum (auf dem iPhone eher so lala, danke Apple für die extra Sicherheitsschicht!).";
         }
       } else {
         launchCapInfo.textContent = "Ton einschalten empfohlen · ca. 2 Min.";
@@ -2229,6 +2252,7 @@
 
     function enterSurfacePlacementStep() {
       cancelActiveBrickDrag();
+      relayoutTablePiecesForMode();
       arState.placedOnSurface = false;
       arState.xrSurfaceDetected = false;
       arState.xrFallbackHintShown = false;
@@ -2510,6 +2534,7 @@
       worldAnchor.scale.setScalar(1.0);
       worldAnchor.visible = true;
       surfaceReticle.visible = false;
+      relayoutTablePiecesForMode();
 
       camera.up.set(0, 1, 0);
       const isPort = window.innerHeight > window.innerWidth;
@@ -2566,10 +2591,19 @@
     // -----------------------------------------------------------------------
     function getIdealRadius(forFinale = false) {
       const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+      const isStudio = arState.mode === "studio";
       if (aspect < 0.85) {
-        // Compact stage tray (+/- 0.355 BU) fits comfortably inside narrow 19.5:9 portrait screens
-        const scatterR = Math.min(2.65, Math.max(2.05, 1.02 / Math.max(0.38, aspect)));
-        return forFinale ? scatterR * 0.90 : scatterR;
+        if (isStudio) {
+          // Full 15-piece layout on Virtueller Tisch (+/- 0.36 x +/- 0.60)
+          const scatterR = Math.min(3.15, Math.max(2.35, 1.24 / Math.max(0.38, aspect)));
+          return forFinale ? scatterR * 0.78 : scatterR;
+        }
+        // Compact 4-stage tray in Kamera-AR (+/- 0.355 BU)
+        const arR = Math.min(2.65, Math.max(2.05, 1.02 / Math.max(0.38, aspect)));
+        return forFinale ? arR * 0.90 : arR;
+      }
+      if (isStudio) {
+        return forFinale ? 1.66 : 1.82;
       }
       return forFinale ? 1.62 : 1.72;
     }
@@ -2764,13 +2798,14 @@
     }
 
     function syncUnlockedStages(animateNew = true) {
-      const targetStage = getHighestUnlockedStage();
+      const isStudio = arState.mode === "studio";
+      const targetStage = isStudio ? 4 : getHighestUnlockedStage();
       let newlyUnlocked = 0;
       for (const p of pieces) {
         if (!p.unlocked && p.stage <= targetStage) {
           p.unlocked = true;
           p.mesh.visible = true;
-          if (animateNew && !isAutoBuilding) {
+          if (animateNew && !isStudio && !isAutoBuilding) {
             p.revealT = 0.0;
             p.mesh.scale.setScalar(0.01);
           } else {
@@ -2780,9 +2815,35 @@
           newlyUnlocked++;
         }
       }
-      if (newlyUnlocked > 0 && animateNew && !isAutoBuilding && !isComplete) {
+      if (newlyUnlocked > 0 && animateNew && !isStudio && !isAutoBuilding && !isComplete) {
         setStatus(`Nächste Stufe freigeschaltet: ${newlyUnlocked} neue Teile liegen bereit.`, false);
       }
+    }
+
+    function relayoutTablePiecesForMode() {
+      const isStudio = arState.mode === "studio";
+      const maxStage = isStudio ? 4 : getHighestUnlockedStage();
+      for (const p of pieces) {
+        const tPos = computeResponsiveTablePos(p, isStudio);
+        p.tablePos.copy(tPos);
+        if (!(p.is_flame && isComplete)) {
+          p.restPos.copy(tPos);
+          p.restQuat.copy(p.initialQuat);
+        }
+        if (!p.placed && !p.anim && !(typeof dragState !== "undefined" && dragState.piece === p) && !(p.is_flame && isComplete)) {
+          p.mesh.position.copy(p.restPos);
+          p.mesh.quaternion.copy(p.restQuat);
+        }
+        const shouldUnlock = isStudio || p.placed || (p.stage <= maxStage);
+        p.unlocked = shouldUnlock;
+        p.mesh.visible = shouldUnlock;
+        p.revealT = 1.0;
+        p.mesh.scale.setScalar(1.0);
+      }
+      if (typeof orbit !== "undefined") {
+        orbit.goalRadius = getIdealRadius(isComplete);
+      }
+      updateProgressAndHint();
     }
 
     function pad2(n) {
@@ -3076,6 +3137,7 @@
       if (flameHaloSprite) flameHaloSprite.material.opacity = 0;
 
       document.title = "Für Christoph / 15 Teile";
+      const isStudio = arState.mode === "studio";
       for (const slots of Object.values(groupSlots)) {
         for (const s of slots) s.occupiedBy = null;
       }
@@ -3083,11 +3145,11 @@
         p.placed = false;
         p.assignedSlot = null;
         p.anim = null;
-        p.unlocked = p.stage === 1;
+        p.unlocked = isStudio || (p.stage === 1);
         p.revealT = 1.0;
         p.mesh.visible = p.unlocked;
         p.mesh.scale.setScalar(1.0);
-        const tPos = computeResponsiveTablePos(p);
+        const tPos = computeResponsiveTablePos(p, isStudio);
         p.tablePos.copy(tPos);
         p.restPos.copy(tPos);
         p.restQuat.copy(p.initialQuat);
@@ -3650,7 +3712,7 @@
       camera.aspect = window.innerWidth / window.innerHeight;
       camera.updateProjectionMatrix();
       renderer.setSize(window.innerWidth, window.innerHeight);
-      orbit.goalRadius = getIdealRadius(isComplete);
+      relayoutTablePiecesForMode();
     });
 
     let prevTime = performance.now();
